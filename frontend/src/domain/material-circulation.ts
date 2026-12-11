@@ -31,7 +31,46 @@ export type Dispatch = {
   references: string[]
   createdAt: string
 }
-export type Docket = { reviews: Review[]; deliveries: Delivery[]; replies: ReplyRecord[]; dispatches: Dispatch[] }
+export type HandoverMode = 'independent' | 'batch'
+export type HandoverVersion = { reference: string; copyDigest: string; approvedAt: string }
+export type HandoverItem = {
+  originalReference: string
+  reference: string
+  copyDigest: string
+  copy: Copy
+  receipt?: Receipt
+  acknowledgedAt: string | null
+  receiptFailures: string[]
+  sealedAt: string | null
+  sealedDigest: string | null
+  history: HandoverVersion[]
+}
+export type ArchivePackage = { packagedAt: string; copies: Copy[] }
+export type ArchiveHandover = {
+  id: string
+  batchId: string
+  recipient: string
+  mode: HandoverMode
+  references: string[]
+  createdAt: string
+  items: HandoverItem[]
+  packages: ArchivePackage[]
+}
+export type ArchiveCheck = { handoverId: string; packagedAt: string; copies: Copy[] }
+export type ArchiveCheckReceipt = {
+  handoverId: string
+  packagedAt: string
+  reference: string
+  copyDigest: string
+  checkedAt: string
+}
+export type Docket = {
+  reviews: Review[]
+  deliveries: Delivery[]
+  replies: ReplyRecord[]
+  dispatches: Dispatch[]
+  handovers: ArchiveHandover[]
+}
 
 export const samplePacket: Packet = {
   documentId: 'HT-041', revision: 'R1', counterparty: '北岭设备合作方',
@@ -107,9 +146,14 @@ export function counterpartySections(packet: Packet): Section[] {
 
 export function loadDocket(storage: Storage): Docket {
   const saved = storage.getItem(storageKey)
-  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [] }
+  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [], handovers: [] }
   const docket = JSON.parse(saved) as Docket
-  return { ...docket, replies: docket.replies ?? [], dispatches: docket.dispatches ?? [] }
+  return {
+    ...docket,
+    replies: docket.replies ?? [],
+    dispatches: docket.dispatches ?? [],
+    handovers: docket.handovers ?? [],
+  }
 }
 
 export function updateDocket(storage: Storage, change: (current: Docket) => void): Docket {
@@ -197,7 +241,7 @@ export async function verifyReceipt(input: string, copy: Copy): Promise<Receipt>
   return { reference: copy.reference, copyDigest: digest, acknowledgedAt }
 }
 
-async function copyDigest(copy: Copy): Promise<string> {
+export async function copyDigest(copy: Copy): Promise<string> {
   const stable = readCopy(JSON.stringify(copy))
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(stable)))
   return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('')
@@ -293,7 +337,7 @@ export function readDispatchFile(input: string): DispatchFile {
   return { batch, recipient, copies }
 }
 
-export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile, filename: string) {
+export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile | ArchiveCheck | ArchiveCheckReceipt, filename: string) {
   const body = JSON.stringify(value, null, 2)
   const url = URL.createObjectURL(new Blob([body], { type: 'application/json' }))
   const anchor = document.createElement('a')
@@ -305,4 +349,272 @@ export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile
 
 export function downloadCopy(copy: Copy) {
   downloadJson(copy, `${copy.documentId}-${copy.revision}.json`)
+}
+
+// ────────────────────────────────────────────────────────
+// 补交归档交接：可接班的批次化封存，逐件核对、逐件或整批封存
+// ────────────────────────────────────────────────────────
+
+function findHandover(docket: Docket, handoverId: string): ArchiveHandover {
+  const handover = docket.handovers.find(item => item.id === handoverId)
+  if (!handover) throw new Error('请先选中要办理的归档交接')
+  return handover
+}
+
+function findHandoverItem(handover: ArchiveHandover, reference: string): HandoverItem {
+  const item = handover.items.find(entry => entry.reference === reference)
+  if (!item) throw new Error('这份实件不在当前归档交接范围内')
+  return item
+}
+
+// 换发替代件后当前编号会变化，旧回执仍需按原批编号或版本史定位到同一份实件。
+function findHandoverItemAcrossVersions(handover: ArchiveHandover, reference: string): HandoverItem {
+  const item = handover.items.find(entry =>
+    entry.reference === reference
+    || entry.originalReference === reference
+    || entry.history.some(version => version.reference === reference),
+  )
+  if (!item) throw new Error('这份实件不在当前归档交接范围内')
+  return item
+}
+
+function publicCopy(copy: Copy): Copy {
+  const sections = copy.sections.filter(section => section.scope === '对方可阅')
+  if (!sections.length) throw new Error(`签发件 ${copy.reference} 没有获准对外的段落，不能进入归档交接`)
+  return { ...copy, sections }
+}
+
+export function createHandover(
+  docket: Docket,
+  id: string,
+  batchId: string,
+  references: string[],
+  mode: HandoverMode,
+  date: string,
+): ArchiveHandover {
+  id = editionId(id, '归档交接号')
+  if (docket.handovers.some(item => item.id === id)) throw new Error('归档交接号已经存在，请打开原交接')
+  if (mode !== 'independent' && mode !== 'batch') throw new Error('封存方式无效')
+  const batch = docket.dispatches.find(item => item.id === batchId)
+  if (!batch) throw new Error('请先登记交接批次，再从批次发起补交归档')
+  if (!references.length || references.length > 20) throw new Error('请从批次中选择 1 至 20 份实件')
+  const chosen = [...new Set(references)]
+  if (chosen.some(reference => !batch.references.includes(reference))) {
+    throw new Error('只能选择该交接批次内的签发件')
+  }
+  const items: HandoverItem[] = chosen.map(reference => {
+    const delivery = findDelivery(docket, reference)
+    if (!delivery.acknowledgedAt) throw new Error(`签发件 ${reference} 尚未实际签收，不能选入归档交接`)
+    const copy = publicCopy(delivery.copy)
+    return {
+      originalReference: reference,
+      reference,
+      copyDigest: '',
+      copy,
+      acknowledgedAt: delivery.acknowledgedAt,
+      receiptFailures: [],
+      sealedAt: null,
+      sealedDigest: null,
+      history: [{ reference, copyDigest: '', approvedAt: date }],
+    }
+  })
+  const handover: ArchiveHandover = {
+    id,
+    batchId,
+    recipient: batch.recipient,
+    mode,
+    references: chosen,
+    createdAt: date,
+    items,
+    packages: [],
+  }
+  docket.handovers.push(handover)
+  return handover
+}
+
+export async function hydrateHandoverDigests(docket: Docket, handoverId: string): Promise<void> {
+  const handover = findHandover(docket, handoverId)
+  for (const item of handover.items) {
+    if (!item.copyDigest) item.copyDigest = await copyDigest(item.copy)
+    for (const version of item.history) {
+      if (version.reference === item.reference && !version.copyDigest) version.copyDigest = item.copyDigest
+    }
+  }
+}
+
+export function recordHandoverFailure(docket: Docket, handoverId: string, reference: string, reason: string): number {
+  const handover = findHandover(docket, handoverId)
+  const item = findHandoverItemAcrossVersions(handover, reference)
+  item.receiptFailures.push(text(reason, '失败原因', 500))
+  return item.receiptFailures.length
+}
+
+export function recordHandoverReceipt(docket: Docket, handoverId: string, receipt: Receipt): HandoverItem {
+  const handover = findHandover(docket, handoverId)
+  const item = findHandoverItemAcrossVersions(handover, receipt.reference)
+  if (item.sealedAt) throw new Error('这份实件已经封存，不能再登记回执')
+  if (receipt.copyDigest !== item.copyDigest) {
+    throw new Error('回执与当前获准版本不匹配，已记为失败结果，不能作为实收依据')
+  }
+  if (item.receipt) {
+    if (item.receipt.acknowledgedAt === receipt.acknowledgedAt && item.receipt.copyDigest === receipt.copyDigest) return item
+    throw new Error('这份实件已有真实回执，不能重复登记')
+  }
+  item.receipt = receipt
+  item.acknowledgedAt = receipt.acknowledgedAt
+  return item
+}
+
+export function approveSubstitute(
+  docket: Docket,
+  handoverId: string,
+  reference: string,
+  newRevision: string,
+  date: string,
+): HandoverItem {
+  const handover = findHandover(docket, handoverId)
+  const item = findHandoverItem(handover, reference)
+  if (item.sealedAt) throw new Error('这份实件已经封存，不能再核准替代件')
+  if (item.receipt) throw new Error('这份实件已有真实回执，应直接封存而不是换发替代件')
+  const documentId = item.copy.documentId
+  const key = `${documentId}/${editionId(newRevision, '替代版本')}`
+  if (key === reference) throw new Error('替代版本不能与原批版本相同')
+  if (item.history.some(version => version.reference === key)) throw new Error('该替代版本已经核准')
+  const review = docket.reviews.find(entry => packetKey(entry.packet) === key)
+  if (!review || review.state !== '已签发') throw new Error('替代件尚未签发，无法核准')
+  const delivery = docket.deliveries.find(entry => entry.copy.reference === key)
+  if (!delivery) throw new Error('替代签发件不存在')
+  const copy = publicCopy(delivery.copy)
+  item.copy = copy
+  item.copyDigest = ''
+  item.reference = key
+  item.acknowledgedAt = null
+  item.receiptFailures = []
+  item.history.push({ reference: key, copyDigest: '', approvedAt: date })
+  return item
+}
+
+export async function sealHandoverItem(
+  docket: Docket,
+  handoverId: string,
+  reference: string,
+  date: string,
+): Promise<ArchiveCheck> {
+  const handover = findHandover(docket, handoverId)
+  if (handover.mode !== 'independent') throw new Error('完整封存方式必须等整批核准签收后一次封存')
+  const item = findHandoverItem(handover, reference)
+  if (item.sealedAt) return buildArchiveCheck(handover)
+  if (!item.receipt) throw new Error('替代件或原件尚未取得真实回执，不能封存')
+  if (!item.copyDigest) item.copyDigest = await copyDigest(item.copy)
+  item.sealedAt = date
+  item.sealedDigest = item.copyDigest
+  return buildArchiveCheck(handover)
+}
+
+export async function completeHandover(docket: Docket, handoverId: string, date: string): Promise<ArchiveCheck> {
+  const handover = findHandover(docket, handoverId)
+  if (handover.mode !== 'batch') throw new Error('独立封存方式按件直接交档，不做整批封存')
+  if (!handover.items.length) throw new Error('归档交接没有实件')
+  if (handover.items.some(item => !item.receipt)) throw new Error('还有实件未取得真实回执，不能整批封存')
+  for (const item of handover.items) {
+    if (!item.copyDigest) item.copyDigest = await copyDigest(item.copy)
+  }
+  for (const item of handover.items) {
+    if (!item.sealedAt) {
+      item.sealedAt = date
+      item.sealedDigest = item.copyDigest
+    }
+  }
+  return buildArchiveCheck(handover)
+}
+
+export function buildArchiveCheck(handover: ArchiveHandover): ArchiveCheck {
+  const copies = handover.items
+    .filter(item => item.sealedAt)
+    .map(item => publicCopy(item.copy))
+  if (!copies.length) throw new Error('还没有已封存实件，不能生成档案查验件')
+  const signature = copies.map(copy => copy.reference).join('|')
+  const existing = handover.packages.find(record => record.copies.map(copy => copy.reference).join('|') === signature)
+  const packagedAt = existing ? existing.packagedAt : new Date().toISOString()
+  const check: ArchiveCheck = { handoverId: handover.id, packagedAt, copies }
+  readArchiveCheck(JSON.stringify(check))
+  if (!existing) handover.packages.push({ packagedAt, copies })
+  return check
+}
+
+export function readArchiveCheck(input: string): ArchiveCheck {
+  const raw = parseDocument(input, '档案查验件', 2 * 1024 * 1024)
+  const handoverId = editionId(raw.handoverId, '归档交接号')
+  const packagedAt = timestamp(raw.packagedAt)
+  if (!Array.isArray(raw.copies) || !raw.copies.length || raw.copies.length > 20) {
+    throw new Error('档案查验件需要包含 1 至 20 份已封存实件')
+  }
+  const copies = raw.copies.map(value => readCopy(JSON.stringify(value)))
+  if (new Set(copies.map(copy => copy.reference)).size !== copies.length) throw new Error('查验件内的实件重复')
+  if (copies.some(copy => copy.sections.some(section => section.scope !== '对方可阅'))) {
+    throw new Error('查验件只能保留当次获准的对外段落')
+  }
+  return { handoverId, packagedAt, copies }
+}
+
+export async function makeArchiveCheckReceipt(check: ArchiveCheck, reference: string, checkedAt = new Date().toISOString()): Promise<ArchiveCheckReceipt> {
+  const copy = check.copies.find(item => item.reference === reference)
+  if (!copy) throw new Error('这份实件不在档案查验件范围内')
+  return {
+    handoverId: check.handoverId,
+    packagedAt: check.packagedAt,
+    reference,
+    copyDigest: await copyDigest(copy),
+    checkedAt: timestamp(checkedAt),
+  }
+}
+
+export async function verifyArchiveCheckReceipt(input: string, check: ArchiveCheck): Promise<ArchiveCheckReceipt> {
+  const raw = parseDocument(input, '档案查验回执')
+  const handoverId = editionId(raw.handoverId, '归档交接号')
+  if (handoverId !== check.handoverId || raw.packagedAt !== check.packagedAt) {
+    throw new Error('查验回执与打开的档案查验件不匹配')
+  }
+  const reference = text(raw.reference, '签发编号', 97)
+  const copy = check.copies.find(item => item.reference === reference)
+  if (!copy) throw new Error('这份实件不在档案查验件范围内')
+  const digest = await copyDigest(copy)
+  if (raw.copyDigest !== digest) throw new Error('查验回执摘要与实件不匹配')
+  const checkedAt = timestamp(raw.checkedAt)
+  if (checkedAt < check.packagedAt) throw new Error('查验时间早于封存时间')
+  return { handoverId, packagedAt: check.packagedAt, reference, copyDigest: digest, checkedAt }
+}
+
+export function handoverRecovery(handover: ArchiveHandover): {
+  id: string
+  mode: HandoverMode
+  items: Array<{
+    reference: string
+    currentReference: string
+    sealed: boolean
+    sealedAt: string | null
+    acknowledgedAt: string | null
+    hasRealReceipt: boolean
+    receiptFailures: number
+    history: HandoverVersion[]
+  }>
+  firstPackageReferences: string[]
+  packageCount: number
+} {
+  return {
+    id: handover.id,
+    mode: handover.mode,
+    items: handover.items.map(item => ({
+      reference: item.originalReference,
+      currentReference: item.reference,
+      sealed: !!item.sealedAt,
+      sealedAt: item.sealedAt,
+      acknowledgedAt: item.acknowledgedAt,
+      hasRealReceipt: !!item.receipt,
+      receiptFailures: item.receiptFailures.length,
+      history: item.history.map(version => ({ ...version })),
+    })),
+    firstPackageReferences: handover.packages[0]?.copies.map(copy => copy.reference) ?? [],
+    packageCount: handover.packages.length,
+  }
 }

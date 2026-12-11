@@ -4,6 +4,7 @@ import Overview from '@/views/Overview.vue'
 import WorkbenchView from '@/views/WorkbenchView.vue'
 import CirculationView from '@/views/CirculationView.vue'
 import DeliveryReaderView from '@/views/DeliveryReaderView.vue'
+import ArchiveCheckView from '@/views/ArchiveCheckView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -11,6 +12,7 @@ const router = createRouter({
     { path: '/', name: 'overview', component: Overview },
     { path: '/circulation', name: 'circulation', component: CirculationView },
     { path: '/delivery-reader', name: 'delivery-reader', component: DeliveryReaderView },
+    { path: '/archive-check', name: 'archive-check', component: ArchiveCheckView },
     { path: '/:moduleKey', name: 'module', component: WorkbenchView, props: true },
   ],
 })
